@@ -30,8 +30,10 @@ const PROBE_HEAD_BYTES: u64 = 256 * 1024;
 const PROBE_TAIL_BYTES: u64 = 64 * 1024;
 
 /// Read windows for a duration, tried in order. Only a file whose tags push the
-/// audio past the first needs the second.
-const DURATION_HEAD_STEPS: &[u64] = &[32 * 1024, PROBE_HEAD_BYTES];
+/// audio past the first needs the next. The last matches the art ceiling: an
+/// mp4's moov holds the embedded picture, so a large cover pushes the moov's
+/// end (and symphonia refuses a truncated moov) past the quarter-MB window.
+const DURATION_HEAD_STEPS: &[u64] = &[32 * 1024, PROBE_HEAD_BYTES, 2 * 1024 * 1024];
 
 /// Read windows for embedded art. Only a file whose tags run past one is read
 /// again, so this is a ceiling rather than a cost per track. Megabyte-sized art
