@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use config::{MusicService, Source};
@@ -6,7 +7,7 @@ use db::Db;
 use futures_util::StreamExt;
 
 use crate::{
-    nextcloud::{ArtTrack, NextcloudClient},
+    nextcloud::{ArtTrack, NextcloudAlbum, NextcloudClient, NextcloudTrack},
     server_ops::ServerConn,
 };
 
@@ -41,6 +42,32 @@ impl NextcloudSource {
     fn client(&self) -> Result<&NextcloudClient, SourceError> {
         self.client.as_ref().ok_or(SourceError::Connectivity)
     }
+
+    /// Album art already stored, by album id. Both passes carry it forward so a
+    /// sync that stops early cannot drop a cached or a manual cover.
+    async fn stored_art(&self) -> HashMap<String, reader::Album> {
+        self.db
+            .albums(&self.source)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "could not reuse stored nextcloud album art");
+                Vec::new()
+            })
+            .into_iter()
+            .map(|album| (album.id.clone(), album))
+            .collect()
+    }
+}
+
+/// The cover to keep for an album whose art pass just produced `fetched`. A
+/// manual cover always wins, matching the sync's own merge.
+fn keep_cover(held: Option<&reader::Album>, fetched: Option<&str>) -> (Option<PathBuf>, bool) {
+    let manual = held.is_some_and(|album| album.manual_cover);
+    let held_path = held.and_then(|album| album.cover_path.clone());
+    if manual || fetched.is_none() {
+        return (held_path, manual);
+    }
+    (fetched.map(PathBuf::from), false)
 }
 
 const CAPABILITIES: Capabilities = Capabilities {
@@ -65,6 +92,9 @@ const ART_CONCURRENCY: usize = 8;
 /// Duration probes in flight at once, held back like the art fetches.
 const DURATION_CONCURRENCY: usize = 8;
 
+/// Track rows per write while a pass is still running.
+const TRACK_WRITE_BATCH: usize = 25;
+
 /// Cache one album's art: a sidecar image if there is one, else the picture the
 /// tracks carry. Parts come by value because a future borrowing the album fails
 /// lifetime inference once buffered inside an `async_trait` method.
@@ -84,17 +114,10 @@ async fn album_art(
     .map(|path| path.to_string_lossy().into_owned())
 }
 
-/// Track lengths by remote path, probed only for paths the last scan left
-/// without one. A header stating no length leaves no mark to reuse, so such a
-/// track is probed again every scan. Paths that stay unknown are absent.
-async fn track_durations(
-    client: &NextcloudClient,
-    db: &Db,
-    source: &Source,
-    paths: &[String],
-) -> HashMap<String, u64> {
-    let mut durations: HashMap<String, u64> = db
-        .tracks_by_keys(source, paths)
+/// Track lengths already stored, by remote path. A header stating no length
+/// leaves no mark to reuse, so such a track is probed again every scan.
+async fn stored_durations(db: &Db, source: &Source, paths: &[String]) -> HashMap<String, u64> {
+    db.tracks_by_keys(source, paths)
         .await
         .unwrap_or_else(|e| {
             tracing::warn!(error = %e, "could not reuse stored nextcloud durations");
@@ -103,30 +126,60 @@ async fn track_durations(
         .into_iter()
         .filter(|track| track.duration > 0)
         .map(|track| (track.id.key().into_owned(), track.duration))
-        .collect();
-
-    // Owned, for the same lifetime reason album_art takes owned parts.
-    let missing: Vec<String> = paths
-        .iter()
-        .filter(|path| !durations.contains_key(*path))
-        .cloned()
-        .collect();
-
-    let probed = futures_util::stream::iter(missing.into_iter().map(|path| async move {
-        let secs = client.probe_duration(&path).await?;
-        Some((path, secs))
-    }))
-    .buffered(DURATION_CONCURRENCY)
-    .collect::<Vec<_>>()
-    .await;
-
-    durations.extend(probed.into_iter().flatten());
-    durations
+        .collect()
 }
 
 /// Cached art, or the sentinel that stops the resolver guessing at a URL.
 fn cover_ref(cached: Option<&str>) -> &str {
     cached.unwrap_or(reader::CoverRef::NO_COVER)
+}
+
+/// One library row from a scanned album.
+fn album_row(
+    album: NextcloudAlbum,
+    cover_path: Option<PathBuf>,
+    manual_cover: bool,
+) -> reader::Album {
+    reader::Album {
+        // No cover segment: a remote path can hold the ':' the ref splits on.
+        id: reader::CoverRef::stored_item_ref(MusicService::Nextcloud, &album.path, None),
+        title: album.title,
+        artist: album.artist,
+        genre: String::new(),
+        year: 0,
+        cover_path,
+        manual_cover,
+    }
+}
+
+/// One library row from a scanned track. The index pass has neither a duration
+/// nor cached art yet and passes 0 and `None`; the full pass fills both.
+fn track_row(track: NextcloudTrack, duration: u64, cover: Option<&str>) -> reader::Track {
+    reader::Track {
+        id: reader::models::TrackId::Server {
+            service: MusicService::Nextcloud,
+            item_id: track.path,
+        },
+        cover: Some(cover_ref(cover).to_string()),
+        album_id: reader::CoverRef::stored_item_ref(
+            MusicService::Nextcloud,
+            &track.album_path,
+            None,
+        ),
+        title: track.title,
+        artist: track.artist.clone(),
+        album: track.album,
+        duration,
+        khz: 0,
+        bitrate: 0,
+        track_number: track.track_number,
+        disc_number: track.disc_number,
+        musicbrainz_release_id: None,
+        musicbrainz_recording_id: None,
+        musicbrainz_track_id: None,
+        playlist_item_id: None,
+        artists: vec![track.artist],
+    }
 }
 
 #[async_trait]
@@ -142,16 +195,66 @@ impl MediaSource for NextcloudSource {
         CAPABILITIES
     }
 
-    async fn fetch_library(&self) -> Result<LibrarySnapshot, SourceError> {
-        use std::path::PathBuf;
+    /// The tree alone, which is one PROPFIND per root. Durations and art are
+    /// what make the full pass slow, so this lands a browsable library in about
+    /// a second and leaves those to follow. Albums are left to the full pass:
+    /// writing them here with no cover would drop a manual one if the sync were
+    /// interrupted before the art was cached.
+    async fn fetch_library_index(&self) -> Result<Option<LibrarySnapshot>, SourceError> {
+        let (albums, tracks) = self
+            .client()?
+            .scan(&self.folders)
+            .await
+            .map_err(SourceError::Backend)?;
 
+        let held = self.stored_art().await;
+        let albums = albums
+            .into_iter()
+            .map(|album| {
+                let id =
+                    reader::CoverRef::stored_item_ref(MusicService::Nextcloud, &album.path, None);
+                let (cover, manual) = keep_cover(held.get(&id), None);
+                album_row(album, cover, manual)
+            })
+            .collect();
+
+        // Carry existing rows' durations and art forward: this pass runs at
+        // every sync start, and writing zeros here wiped what the previous
+        // run's probes had already landed.
+        let paths: Vec<String> = tracks.iter().map(|track| track.path.clone()).collect();
+        let existing: HashMap<String, reader::Track> = self
+            .db
+            .tracks_by_keys(&self.source, &paths)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|track| (track.id.key().into_owned(), track))
+            .collect();
+
+        Ok(Some(LibrarySnapshot {
+            albums,
+            tracks: tracks
+                .into_iter()
+                .map(|track| {
+                    let held = existing.get(&track.path);
+                    let duration = held.map_or(0, |row| row.duration);
+                    let cover = held
+                        .and_then(|row| row.cover.as_deref())
+                        .filter(|cover| *cover != reader::CoverRef::NO_COVER);
+                    track_row(track, duration, cover)
+                })
+                .collect(),
+            artist_images: Vec::new(),
+        }))
+    }
+
+    async fn fetch_library(&self) -> Result<LibrarySnapshot, SourceError> {
         let client = self.client()?;
         let (albums, tracks) = client
             .scan(&self.folders)
             .await
             .map_err(SourceError::Backend)?;
 
-        // Nothing persists until the snapshot is whole, so a serial pass here stalls the sync.
         let mut jobs = Vec::with_capacity(albums.len());
         for album in &albums {
             jobs.push(album_art(
@@ -160,68 +263,85 @@ impl MediaSource for NextcloudSource {
                 album.art_track.clone(),
             ));
         }
-        let covers = futures_util::stream::iter(jobs)
-            .buffered(ART_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await;
 
+        let held = self.stored_art().await;
+        // Each album is written as its art arrives, in scan order, so the grid
+        // fills in and a sync that stops early keeps what it already fetched.
+        let mut art = futures_util::stream::iter(jobs).buffered(ART_CONCURRENCY);
+        let mut scanned = albums.into_iter();
         // Per album, before the tracks, so an album's tracks share one file.
         let mut cached_covers: HashMap<String, String> = HashMap::new();
-        let mut out_albums = Vec::with_capacity(albums.len());
+        let mut out_albums = Vec::new();
 
-        for (album, cached) in albums.into_iter().zip(covers) {
-            if let Some(path) = &cached {
+        while let Some(fetched) = art.next().await {
+            let Some(album) = scanned.next() else { break };
+            if let Some(path) = &fetched {
                 cached_covers.insert(album.path.clone(), path.clone());
             }
-
-            out_albums.push(reader::Album {
-                // No cover segment: a remote path can hold the ':' the ref splits on.
-                id: reader::CoverRef::stored_item_ref(MusicService::Nextcloud, &album.path, None),
-                title: album.title,
-                artist: album.artist,
-                genre: String::new(),
-                year: 0,
-                cover_path: cached.as_deref().map(PathBuf::from),
-                manual_cover: false,
-            });
+            let id = reader::CoverRef::stored_item_ref(MusicService::Nextcloud, &album.path, None);
+            let (cover, manual) = keep_cover(held.get(&id), fetched.as_deref());
+            let row = album_row(album, cover, manual);
+            self.upsert_albums(std::slice::from_ref(&row)).await?;
+            out_albums.push(row);
         }
 
         let paths: Vec<String> = tracks.iter().map(|track| track.path.clone()).collect();
-        let durations = track_durations(client, &self.db, &self.source, &paths).await;
+        let stored = stored_durations(&self.db, &self.source, &paths).await;
 
-        let out_tracks = tracks
+        // Rows go in with their art before the length probes, so the covers are
+        // there even if the sync stops in the pass that takes the longest.
+        let mut out_tracks: Vec<reader::Track> = tracks
             .into_iter()
             .map(|track| {
                 let cached = cached_covers.get(&track.album_path).map(String::as_str);
-                let duration = durations.get(&track.path).copied().unwrap_or(0);
-                reader::Track {
-                    id: reader::models::TrackId::Server {
-                        service: MusicService::Nextcloud,
-                        item_id: track.path,
-                    },
-                    cover: Some(cover_ref(cached).to_string()),
-                    album_id: reader::CoverRef::stored_item_ref(
-                        MusicService::Nextcloud,
-                        &track.album_path,
-                        None,
-                    ),
-                    title: track.title,
-                    artist: track.artist.clone(),
-                    album: track.album,
-                    // 0 when neither the listing nor the header stated one.
-                    duration,
-                    khz: 0,
-                    bitrate: 0,
-                    track_number: track.track_number,
-                    disc_number: track.disc_number,
-                    musicbrainz_release_id: None,
-                    musicbrainz_recording_id: None,
-                    musicbrainz_track_id: None,
-                    playlist_item_id: None,
-                    artists: vec![track.artist],
-                }
+                // 0 when neither the listing nor a stored header stated one.
+                let duration = stored.get(&track.path).copied().unwrap_or(0);
+                track_row(track, duration, cached)
             })
             .collect();
+        for chunk in out_tracks.chunks(TRACK_WRITE_BATCH) {
+            self.upsert_tracks(chunk).await?;
+        }
+
+        // Owned, for the same lifetime reason album_art takes owned parts.
+        let missing: Vec<String> = paths
+            .iter()
+            .filter(|path| !stored.contains_key(*path))
+            .cloned()
+            .collect();
+        let at: HashMap<&str, usize> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| (path.as_str(), i))
+            .collect();
+
+        let mut probes = futures_util::stream::iter(missing.into_iter().map(|path| async move {
+            let secs = client.probe_duration(&path).await?;
+            Some((path, secs))
+        }))
+        .buffered(DURATION_CONCURRENCY);
+
+        // Flushed in batches so lengths appear as they resolve rather than all
+        // at the end, which is where an interrupted sync used to lose them.
+        let mut pending: Vec<usize> = Vec::new();
+        while let Some(probed) = probes.next().await {
+            let Some((path, secs)) = probed else { continue };
+            let Some(&i) = at.get(path.as_str()) else {
+                continue;
+            };
+            out_tracks[i].duration = secs;
+            pending.push(i);
+            if pending.len() >= TRACK_WRITE_BATCH {
+                let rows: Vec<reader::Track> =
+                    pending.drain(..).map(|i| out_tracks[i].clone()).collect();
+                self.upsert_tracks(&rows).await?;
+            }
+        }
+        if !pending.is_empty() {
+            let rows: Vec<reader::Track> =
+                pending.drain(..).map(|i| out_tracks[i].clone()).collect();
+            self.upsert_tracks(&rows).await?;
+        }
 
         Ok(LibrarySnapshot {
             albums: out_albums,

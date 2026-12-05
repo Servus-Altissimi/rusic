@@ -293,6 +293,14 @@ pub trait MediaSource: Send + Sync {
         Ok(LibrarySnapshot::default())
     }
 
+    /// A cheap first pass for a source whose full fetch runs for minutes. The
+    /// caller persists it before asking for [`Self::fetch_library`], so a sync
+    /// that is interrupted part way still leaves a usable library behind.
+    /// `None` means the full fetch is cheap enough to be the only pass.
+    async fn fetch_library_index(&self) -> Result<Option<LibrarySnapshot>, SourceError> {
+        Ok(None)
+    }
+
     /// Fetch a playlist's tracks from the remote. Local playlists resolve their
     /// refs from the DB, so the default is empty — only server impls override.
     async fn fetch_playlist_entries(

@@ -96,23 +96,17 @@ pub fn LibraryPage(
 
     // Remote sync (servers). Local never calls this — its refresh is `on_rescan`.
     let mut has_fetched = use_signal(|| false);
-    let mut sync_server = move || {
+    let mut sync_server = move |force: bool| {
         has_fetched.set(true);
-        crate::server::subsonic_sync::spawn_library_sync(true);
+        crate::server::subsonic_sync::spawn_library_sync(true, force);
     };
     // First visit with an empty server library → auto-pull once.
     use_effect(move || {
         if !caps().sync {
             return;
         }
-        if !*has_fetched.read()
-            && let Some(total) = *window.total.read()
-        {
-            if total == 0 {
-                sync_server();
-            } else {
-                has_fetched.set(true);
-            }
+        if !*has_fetched.read() && window.total.read().is_some() {
+            sync_server(false);
         }
     });
 
@@ -466,7 +460,7 @@ pub fn LibraryPage(
                         if caps().scan_folders {
                             on_rescan.call(());
                         } else if caps().sync {
-                            sync_server();
+                            sync_server(true);
                         }
                     },
                     i { class: "fa-solid fa-rotate" }

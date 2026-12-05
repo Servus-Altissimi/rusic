@@ -74,11 +74,9 @@ pub fn Album(
         if !caps().sync || *has_fetched.read() {
             return;
         }
-        if let Some(albums) = albums_res.read().clone() {
+        if albums_res.read().is_some() {
             has_fetched.set(true);
-            if albums.is_empty() {
-                crate::server::subsonic_sync::spawn_library_sync(false);
-            }
+            crate::server::subsonic_sync::spawn_library_sync(false, false);
         }
     });
 

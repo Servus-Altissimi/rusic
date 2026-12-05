@@ -100,19 +100,15 @@ pub fn HomeBody(
     // Servers fill an empty cache by syncing; local is populated by the scan.
     let mut fetch_remote = move || {
         has_fetched.set(true);
-        crate::server::subsonic_sync::spawn_library_sync(false);
+        crate::server::subsonic_sync::spawn_library_sync(false, false);
     };
 
     use_effect(move || {
         if !caps().sync || *has_fetched.read() {
             return;
         }
-        if let Some(albums) = albums_res.read().as_ref() {
-            if albums.is_empty() {
-                fetch_remote();
-            } else {
-                has_fetched.set(true);
-            }
+        if albums_res.read().is_some() {
+            fetch_remote();
         }
     });
 
